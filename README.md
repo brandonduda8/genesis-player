@@ -79,8 +79,8 @@ No Gradle wrapper is committed; CI downloads Gradle 8.7 and runs it with
 cd android && gradle testDebugUnitTest --no-daemon
 ```
 
-> **Current status:** the latest `player-gate` run on `main` (2026-09-30)
-> failed at the "Golden Phase 1 screens" step; `catalog-validate` passed.
+The emulator gate tests against a pinned copy of the catalog, so changes to the live
+catalog in `genesis-catalog` don't break the build.
 
 ## Catalog validation
 
