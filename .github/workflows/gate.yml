@@ -931,8 +931,15 @@ jobs:
             # (cause not pinned down yet). Log what has focus, close any system
             # dialog, retry once.
             adb shell input swipe "$@" && return 0
-            echo "swipe $* failed; focus: $(adb shell dumpsys window | grep -m1 mCurrentFocus | tr -s ' ')"
-            adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null || true
+            echo "swipe $* failed; adb state: $(adb get-state 2>&1); emulator process: $(pgrep -f qemu-system >/dev/null && echo alive || echo GONE)"
+            if [ "$(adb get-state 2>/dev/null)" != "device" ]; then
+              # adb lost the emulator; reconnect if the emulator itself is still running
+              adb reconnect offline > /dev/null 2>&1 || true
+              timeout 60 adb wait-for-device || echo "emulator did not come back within 60 s"
+            else
+              echo "focus: $(adb shell dumpsys window | grep -m1 mCurrentFocus | tr -s ' ')"
+              adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null || true
+            fi
             sleep 1
             adb shell input swipe "$@" && return 0
             echo "swipe $* failed twice; continuing, the next content check decides"
@@ -1038,6 +1045,23 @@ jobs:
           fi
           echo "GOLDEN PHASE 1 GATE PASS"
 
+      - name: Emulator diagnostics on failure
+        if: failure()
+        run: |
+          # Several runs lost the emulator mid-step ("adb: device offline" after a
+          # ~50 s hang). Record enough to tell a crash, a hang and the OOM killer apart.
+          echo "--- adb devices ---"; adb devices || true
+          echo "--- emulator processes ---"; pgrep -af 'qemu-system|emulator' || echo "no emulator process running"
+          echo "--- host memory ---"; free -m || true
+          echo "--- kernel OOM / kill messages ---"; sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom|killed process' | tail -20 || true
+          echo "--- tail of /tmp/emu.log ---"; tail -150 /tmp/emu.log 2>/dev/null || echo "no emulator log"
+      - name: Upload emulator log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-log
+          path: /tmp/emu.log
+          if-no-files-found: ignore
       - name: Upload Golden Phase 1 screenshots
         if: always()
         uses: actions/upload-artifact@v4
