@@ -157,6 +157,11 @@ jobs:
           export ANDROID_HOME=/usr/local/lib/android/sdk
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           APK=android/app/build/outputs/apk/debug/app-debug.apk
+          # Start this phase's logcat window here, like every later phase does.
+          # Without it the any-package ANR check below also reads ANRs the stock
+          # launcher / GMS raise while the emulator is still settling after boot,
+          # before our APK is even installed. ANRs during this phase still fail.
+          adb logcat -c
           echo "--- install ---"
           adb install -r "$APK"
           adb shell pm grant com.apexforge.genesisplayer android.permission.POST_NOTIFICATIONS || true
@@ -281,6 +286,41 @@ jobs:
         run: |
           export ANDROID_HOME=/usr/local/lib/android/sdk
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          # The live catalog (genesis-catalog main) is curated by hand and can be
+          # tiny or empty, so the gate no longer depends on its contents. Phase A
+          # proves the app applies whatever the live catalog holds; every later
+          # phase runs against a pinned fixture: the golden v10 catalog (444
+          # tracks, Full Blend, the Tha Aadity SoundCloud shelf) at commit 9e0126a.
+          curl -sf --max-time 30 "https://raw.githubusercontent.com/brandonduda8/genesis-catalog/9e0126ad4566147496ad1b9795cc56933f1f8395/catalog.json" -o /tmp/fixture_catalog.json \
+            || { echo "FIXTURE CATALOG FETCH FAILED"; exit 1; }
+          python3 -c "import json; c=json.load(open('/tmp/fixture_catalog.json')); assert c['track_count']==len(c['tracks'])==444, c['track_count']"
+          cat > /tmp/load_fixture.sh << 'SHEOF'
+          # Usage: load_fixture BASE_VERSION. Serves the pinned fixture at
+          # BASE_VERSION+1 on a local server, makes the app refresh against it,
+          # and waits until the app logs that it applied it. Prints the version.
+          load_fixture() {
+            local v=$(( $1 + 1 ))
+            mkdir -p /tmp/fixture_srv
+            python3 -c "import json,sys; c=json.load(open('/tmp/fixture_catalog.json')); c['version']=int(sys.argv[1]); json.dump(c, open('/tmp/fixture_srv/catalog.json','w'))" "$v"
+            (cd /tmp/fixture_srv && nohup python3 -m http.server 18998 > /tmp/http_fixture.log 2>&1 & echo $! > /tmp/http_fixture.pid)
+            sleep 2
+            adb reverse tcp:18998 tcp:18998 >/dev/null
+            adb shell am start -n com.apexforge.genesisplayer/.MainActivity \
+              -a com.apexforge.genesisplayer.TEST_REFRESH \
+              --es catalog_url "http://127.0.0.1:18998/catalog.json" >/dev/null
+            local ok=0
+            for i in $(seq 1 24); do
+              if adb logcat -d | grep -Eq "RemoteCatalog: applied version $v \(444 tracks"; then ok=1; break; fi
+              sleep 5
+            done
+            adb reverse --remove tcp:18998 >/dev/null 2>&1 || true
+            kill "$(cat /tmp/http_fixture.pid 2>/dev/null)" 2>/dev/null || true
+            [ "$ok" = "1" ] || { echo "FIXTURE CATALOG NOT APPLIED (want v$v, 444 tracks)" >&2; return 1; }
+            echo "$v"
+          }
+          SHEOF
+          sed -i 's/^          //' /tmp/load_fixture.sh
+          . /tmp/load_fixture.sh
           echo "--- PHASE A: fresh install must pick up the live catalog on launch ---"
           adb shell pm clear com.apexforge.genesisplayer
           adb logcat -c
@@ -293,9 +333,11 @@ jobs:
           adb logcat -d | grep -E "RemoteCatalog|RemoteConfig" | tail -6
           APPLIED=$(adb logcat -d | grep -Eo "RemoteCatalog: applied version [0-9]+ \([0-9]+ tracks" | tail -1)
           COUNT=$(echo "$APPLIED" | grep -Eo "[0-9]+ tracks" | grep -Eo "[0-9]+")
-          [ -n "$COUNT" ] && [ "$COUNT" -ge 351 ] \
-            || { echo "REMOTE CATALOG NOT APPLIED ON LAUNCH (got: $APPLIED)"; exit 1; }
-          echo "REMOTE CATALOG APPLIED ON LAUNCH ($APPLIED; >=351 incl. SoundCloud shelf)"
+          LIVE_TC=$(curl -s --max-time 30 "https://raw.githubusercontent.com/brandonduda8/genesis-catalog/master/catalog.json" | python3 -c "import json,sys; print(json.load(sys.stdin)['track_count'])")
+          echo "live catalog track_count=$LIVE_TC"
+          [ -n "$COUNT" ] && [ -n "$LIVE_TC" ] && [ "$COUNT" = "$LIVE_TC" ] \
+            || { echo "REMOTE CATALOG NOT APPLIED ON LAUNCH (got: $APPLIED, live track_count: $LIVE_TC)"; exit 1; }
+          echo "REMOTE CATALOG APPLIED ON LAUNCH ($APPLIED = live track_count)"
           # APPLIED_V: the version the APP itself holds. Phase B's test catalog
           # is derived from this, NOT from a fresh CDN fetch — the CDN serves
           # stale copies per-edge, and a mid-run catalog publish would collide
@@ -304,7 +346,11 @@ jobs:
           # no-opped and the gate blamed the app).
           APPLIED_V=$(echo "$APPLIED" | grep -Eo "applied version [0-9]+" | grep -Eo "[0-9]+")
           [ -n "$APPLIED_V" ] || { echo "COULD NOT PARSE APPLIED CATALOG VERSION"; exit 1; }
-          echo "app holds catalog v$APPLIED_V; test catalog will be v$((APPLIED_V + 1))"
+          echo "app holds live catalog v$APPLIED_V"
+          echo "--- PHASE A1: refresh against the pinned fixture catalog ---"
+          adb logcat -c
+          APPLIED_V=$(load_fixture "$APPLIED_V") || exit 1
+          echo "FIXTURE APPLIED: v$APPLIED_V (444 tracks); test catalog will be v$((APPLIED_V + 1))"
           echo "--- PHASE A2: SoundCloud shelf plays end to end on the emulator ---"
           adb logcat -c
           # Nested quotes: the playlist name must survive adb's remote-shell
@@ -315,7 +361,7 @@ jobs:
             -a com.apexforge.genesisplayer.TEST_PLAY --es playlist "'Tha Aadity'"
           # Prove the SHELF (not the full-library fallback) queued: the
           # playTracks count must equal the live catalog's Tha Aadity membership.
-          SHELF_N=$(curl -s --max-time 30 "https://raw.githubusercontent.com/brandonduda8/genesis-catalog/master/catalog.json" | python3 -c "import json,sys; c=json.load(sys.stdin); print(sum(1 for t in c['tracks'] if 'Tha Aadity' in (t.get('playlists') or [])))")
+          SHELF_N=$(python3 -c "import json,sys; c=json.load(open('/tmp/fixture_catalog.json')); print(sum(1 for t in c['tracks'] if 'Tha Aadity' in (t.get('playlists') or [])))")
           [ -n "$SHELF_N" ] || { echo "CATALOG FETCH FAILED (shelf size)"; exit 1; }
           echo "expected shelf size: $SHELF_N"
           SC_QUEUED=0; Q=""
@@ -342,7 +388,7 @@ jobs:
           echo "SOUNDCLOUD SHELF PROVEN: resolve -> signed stream -> position advancing"
           echo "--- local test server: magenta-accent config + catalog at live+1 ---"
           mkdir -p /tmp/remote_test
-          curl -s --max-time 30 "https://raw.githubusercontent.com/brandonduda8/genesis-catalog/master/catalog.json" -o /tmp/remote_test/catalog.json
+          cp /tmp/fixture_catalog.json /tmp/remote_test/catalog.json
           curl -s --max-time 30 "https://raw.githubusercontent.com/brandonduda8/genesis-catalog/master/config.json" -o /tmp/remote_test/config.json
           TEST_CAT_V=$(APPLIED_V=$APPLIED_V python3 - << 'PYEOF'
           import json, os
@@ -429,11 +475,19 @@ jobs:
           export ANDROID_HOME=/usr/local/lib/android/sdk
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           echo "--- FB1: Full Blend exists with the FULL catalog track count ---"
-          LIVE_COUNT=$(curl -s --max-time 30 "https://raw.githubusercontent.com/brandonduda8/genesis-catalog/master/catalog.json" | python3 -c "import json,sys; print(json.load(sys.stdin)['track_count'])")
-          echo "live catalog track_count=$LIVE_COUNT"
+          . /tmp/load_fixture.sh
+          LIVE_COUNT=$(python3 -c "import json; print(json.load(open('/tmp/fixture_catalog.json'))['track_count'])")
+          echo "fixture catalog track_count=$LIVE_COUNT"
           adb shell pm clear com.apexforge.genesisplayer
           adb logcat -c
           adb shell am start -n com.apexforge.genesisplayer/.MainActivity
+          for i in $(seq 1 24); do
+            if adb logcat -d | grep -Eq "RemoteCatalog: applied version [0-9]+ \("; then break; fi
+            sleep 5
+          done
+          LIVE_V=$(adb logcat -d | grep -Eo "RemoteCatalog: applied version [0-9]+" | tail -1 | grep -Eo "[0-9]+")
+          [ -n "$LIVE_V" ] || { echo "LIVE CATALOG NOT APPLIED AFTER CLEAR"; exit 1; }
+          load_fixture "$LIVE_V" > /dev/null || exit 1
           for i in $(seq 1 24); do
             if adb logcat -d | grep -q "RemoteCatalog: playlist 'Full Blend'"; then break; fi
             sleep 5
@@ -443,7 +497,7 @@ jobs:
           FB_COUNT=$(echo "$FB_LINE" | grep -Eo "[0-9]+" | tail -1)
           [ -n "$FB_COUNT" ] && [ "$FB_COUNT" = "$LIVE_COUNT" ] \
             || { echo "FULL BLEND COUNT MISMATCH (got $FB_COUNT, live $LIVE_COUNT)"; exit 1; }
-          echo "FULL BLEND PROVEN: $FB_COUNT tracks = full live catalog"
+          echo "FULL BLEND PROVEN: $FB_COUNT tracks = full fixture catalog"
           echo "--- FB2: like/dislike buttons render on Now Playing ---"
           sleep 3
           # Golden Phase 1: the app now opens on the Crate, so open the
@@ -496,7 +550,7 @@ jobs:
           echo "--- FB3: Full Blend shuffle playback advances ---"
           adb logcat -c
           adb shell am start -n com.apexforge.genesisplayer/.MainActivity \
-            -a com.apexforge.genesisplayer.TEST_PLAY --es playlist "Full Blend" --ez shuffle true
+            -a com.apexforge.genesisplayer.TEST_PLAY --es playlist "'Full Blend'" --ez shuffle true
           FB_PLAYING=0; FB_PREV=""
           for i in $(seq 1 24); do
             R=$(python3 /tmp/session_probe.py)
@@ -531,7 +585,7 @@ jobs:
           echo "--- FB5: disliked track never resurfaces in a Full Blend queue ---"
           adb logcat -c
           adb shell am start -n com.apexforge.genesisplayer/.MainActivity \
-            -a com.apexforge.genesisplayer.TEST_PLAY --es playlist "Full Blend" --ez shuffle true
+            -a com.apexforge.genesisplayer.TEST_PLAY --es playlist "'Full Blend'" --ez shuffle true
           for i in $(seq 1 12); do
             if adb logcat -d | grep -q "playTracks: queue"; then break; fi
             sleep 5
@@ -552,7 +606,7 @@ jobs:
           adb logcat -d | grep -q "rating: like" || { echo "LIKE NOT RECORDED"; exit 1; }
           adb logcat -c
           adb shell am start -n com.apexforge.genesisplayer/.MainActivity \
-            -a com.apexforge.genesisplayer.TEST_PLAY --es playlist "Full Blend"
+            -a com.apexforge.genesisplayer.TEST_PLAY --es playlist "'Full Blend'"
           for i in $(seq 1 12); do
             if adb logcat -d | grep -q "playTracks: queue"; then break; fi
             sleep 5
@@ -646,7 +700,7 @@ jobs:
           }
           echo "--- W1: big queue playing, then open the Now Playing tab ---"
           adb shell am start -n com.apexforge.genesisplayer/.MainActivity \
-            -a com.apexforge.genesisplayer.TEST_PLAY --es playlist "Full Blend" --ez shuffle true
+            -a com.apexforge.genesisplayer.TEST_PLAY --es playlist "'Full Blend'" --ez shuffle true
           W_PLAYING=0; W_PREV=""
           for i in $(seq 1 24); do
             R=$(python3 /tmp/session_probe.py)
@@ -872,6 +926,17 @@ jobs:
             done
             echo "$tag renders: $*"
           }
+          swipe() {  # scroll helper; the ui_has/shot checks after it are the assertions
+            # `adb shell input swipe` exited 255 mid-step on two CI runs in Dec 2026
+            # (cause not pinned down yet). Log what has focus, close any system
+            # dialog, retry once.
+            adb shell input swipe "$@" && return 0
+            echo "swipe $* failed; focus: $(adb shell dumpsys window | grep -m1 mCurrentFocus | tr -s ' ')"
+            adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null || true
+            sleep 1
+            adb shell input swipe "$@" && return 0
+            echo "swipe $* failed twice; continuing, the next content check decides"
+          }
           shot() {  # $1 = name; screenshot + ANR-dialog pixel check
             adb shell screencap -p "/sdcard/golden_$1.png" || true
             adb pull "/sdcard/golden_$1.png" "/tmp/golden_$1.png" > /dev/null || true
@@ -880,7 +945,7 @@ jobs:
           }
           echo "--- G0: playback running (the BRKN step's Full Blend shuffle) ---"
           adb shell am start -n com.apexforge.genesisplayer/.MainActivity \
-            -a com.apexforge.genesisplayer.TEST_PLAY --es playlist "Full Blend" --ez shuffle true
+            -a com.apexforge.genesisplayer.TEST_PLAY --es playlist "'Full Blend'" --ez shuffle true
           G_PLAYING=0; G_PREV=""
           for i in $(seq 1 24); do
             POS=$(python3 /tmp/session_probe.py | grep -oE 'POS=[0-9]+' | cut -d= -f2)
@@ -895,7 +960,7 @@ jobs:
           sleep 3
           ui_has crate "Turned alive." "BANGERS" "SOFT" "ASK APOLLO" "Fresh signals" "Next track" || exit 1
           shot crate || exit 1
-          adb shell input swipe 540 1700 540 700 900  # slow drag: the crate list sits below the fold
+          swipe 540 1700 540 700 900  # slow drag: the crate list sits below the fold
           sleep 2
           echo "--- G1b: YOUR CRATE section sits below the Fresh-signals carousel — scroll to it ---"
           CRATE_OK=0
@@ -903,14 +968,14 @@ jobs:
             adb shell uiautomator dump /sdcard/ui.xml > /dev/null
             adb pull /sdcard/ui.xml /tmp/ui_crate.xml > /dev/null
             if grep -qF "YOUR CRATE" /tmp/ui_crate.xml && grep -qF "Energy read from catalog tags" /tmp/ui_crate.xml; then CRATE_OK=1; break; fi
-            adb shell input swipe 540 1700 540 600 800
+            swipe 540 1700 540 600 800
             sleep 2
           done
           [ "$CRATE_OK" = "1" ] || { echo "MISSING crate YOUR CRATE section: YOUR CRATE / Energy read from catalog tags"; exit 1; }
           echo "crate YOUR CRATE renders: YOUR CRATE, Energy read from catalog tags"
           shot crate_list || exit 1
           echo "--- G2: ASK APOLLO jumps to the Apollo chat tab ---"
-          adb shell input swipe 540 700 540 1900 300; adb shell input swipe 540 700 540 1900 300
+          swipe 540 700 540 1900 300; swipe 540 700 540 1900 300
           sleep 1
           tap_exact "ASK APOLLO" || exit 1
           sleep 3
@@ -934,7 +999,7 @@ jobs:
             adb shell uiautomator dump /sdcard/ui.xml > /dev/null
             adb pull /sdcard/ui.xml /tmp/ui_more.xml > /dev/null
             if grep -qF "Full library" /tmp/ui_more.xml && grep -qF "Apollo drops" /tmp/ui_more.xml; then MORE_OK=1; break; fi
-            adb shell input swipe 540 1700 540 600 800
+            swipe 540 1700 540 600 800
             sleep 2
           done
           [ "$MORE_OK" = "1" ] || { echo "MISSING playlists MORE section: Full library / Apollo drops"; exit 1; }
