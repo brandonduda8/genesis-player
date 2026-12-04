@@ -10,10 +10,8 @@ LoudnessEnhancer) and Apollo recommendations. A personal project, built for
 its author's own listening. Ember/Genesis palette: ash black, ember
 orange, phoenix gold.
 
-> **Naming note:** this README and the Android `app_name` string
-> (`android/app/src/main/res/values/strings.xml`) say "Aurum"; the
-> `app_name` in `android/app/src/main/assets/config.json` says "Genesis Player".
-> No rename is made here. Which name to use is Brandon's decision.
+The app ships as **Aurum**; the repository and package
+(`com.apexforge.genesisplayer`) keep the original Genesis Player name.
 
 ## What it is
 
