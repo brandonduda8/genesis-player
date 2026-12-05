@@ -118,6 +118,8 @@ jobs:
           fi
           test -f ~/.android/avd/gate34.ini || { echo "AVD CREATION FAILED"; exit 1; }
           echo "AVD ready"
+          # -gpu swangle_indirect (ANGLE over SwiftShader Vulkan): the older swiftshader_indirect
+          # renderer segfaulted mid-gate (exit 139) in 5 of 13 runs; swangle passed 7 of 7 (Dec 2026).
           sg kvm -c "nohup bash -c '$ANDROID_HOME/emulator/emulator -avd gate34 -no-window -gpu ${EMU_GPU:-swangle_indirect} -no-snapshot -no-audio -no-boot-anim -camera-back none; echo \"EMULATOR EXITED code=\$? (128+N means killed by signal N)\"' > /tmp/emu.log 2>&1 &"
           sleep 20
           for i in $(seq 1 100); do
