@@ -4,13 +4,9 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Log
+import java.net.HttpURLConnection
 import java.net.URL
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
+import javax.net.ssl.SSLException
 
 private const val TAG = "GenesisPlayer"
 
@@ -23,11 +19,15 @@ private const val TAG = "GenesisPlayer"
  *   POST https://zane-box-1.tail63e556.ts.net:18801/apollo/decide   (proposed — see contract note)
  *   POST https://zane-box-1.tail63e556.ts.net:18801/history
  *
- * The tailnet serve cert comes from the tailnet's internal CA, which Android
- * does not trust by default. Like TasteSync, this uses a trust manager scoped
- * to the single hardcoded tailnet host — the WireGuard tailnet (authenticated
- * peers, encrypted transport) is the auth boundary. Never used for any other
- * host. There are no accounts, no tokens, no logins.
+ * TLS uses the platform default trust store and hostname verification —
+ * there is NO custom TrustManager. The server must present a publicly trusted
+ * certificate for its *.ts.net name; `tailscale cert` (or `tailscale serve`
+ * with HTTPS enabled for the tailnet) issues a Let's Encrypt cert that Android
+ * trusts out of the box. See README "Apollo server TLS".
+ *
+ * If the cert is not trusted, every call fails closed: it returns -1 (transport
+ * failure) exactly like an unreachable host, callers fall back / keep their
+ * work queued, and nothing crashes. There are no accounts, no tokens, no logins.
  */
 object ApolloNet {
     const val HOST = "zane-box-1.tail63e556.ts.net"
@@ -41,22 +41,9 @@ object ApolloNet {
     const val PUBLIC_SUGGESTIONS_URL =
         "https://raw.githubusercontent.com/brandonduda8/genesis-catalog/master/apollo_suggestions.json"
 
-    private fun tailnetSsl(): SSLContext {
-        val permissive = object : X509TrustManager {
-            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-        }
-        return SSLContext.getInstance("TLS").apply {
-            init(null, arrayOf<TrustManager>(permissive), SecureRandom())
-        }
-    }
-
-    private fun open(url: String, connectMs: Int, readMs: Int): HttpsURLConnection {
-        val c = URL(url).openConnection() as HttpsURLConnection
-        if (URL(url).host == HOST) {
-            c.sslSocketFactory = tailnetSsl().socketFactory
-        }
+    /** Platform-default TLS (system trust store + hostname verification). */
+    private fun open(url: String, connectMs: Int, readMs: Int): HttpURLConnection {
+        val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = connectMs
         c.readTimeout = readMs
         return c
@@ -79,6 +66,9 @@ object ApolloNet {
             } catch (e: Exception) { null }
             c.disconnect()
             code to payload
+        } catch (e: SSLException) {
+            Log.w(TAG, "ApolloNet: POST $url TLS rejected (${e.message}) — server needs a trusted cert (tailscale cert)")
+            -1 to null
         } catch (e: Exception) {
             Log.i(TAG, "ApolloNet: POST $url failed (${e.javaClass.simpleName}: ${e.message})")
             -1 to null
@@ -99,6 +89,9 @@ object ApolloNet {
             } catch (e: Exception) { null }
             c.disconnect()
             code to payload
+        } catch (e: SSLException) {
+            Log.w(TAG, "ApolloNet: GET $url TLS rejected (${e.message}) — server needs a trusted cert (tailscale cert)")
+            -1 to null
         } catch (e: Exception) {
             Log.i(TAG, "ApolloNet: GET $url failed (${e.javaClass.simpleName}: ${e.message})")
             -1 to null
