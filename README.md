@@ -53,6 +53,33 @@ exemption safe). Release builds ignore it.
 **Stack:** Kotlin, Jetpack Compose (BOM 2024.10), Media3 ExoPlayer +
 MediaSessionService, `android.media.audiofx`. minSdk 26, targetSdk 34.
 
+## Apollo server TLS
+
+The app talks to Apollo (chat, drops, history, and the ratings receiver) at
+`https://zane-box-1.tail63e556.ts.net:18801` using Android's **default** TLS
+trust store and hostname checks. There is no "accept any certificate" code, so
+the server must present a publicly trusted certificate for its `*.ts.net` name.
+
+Tailscale issues one for free (Let's Encrypt, trusted by Android):
+
+1. In the Tailscale admin console, under DNS, turn on MagicDNS and HTTPS Certificates.
+2. On the Apollo machine, run:
+   `sudo tailscale cert zane-box-1.tail63e556.ts.net`
+   and point the server at the `.crt` / `.key` it writes, **or** let Tailscale
+   terminate TLS for you with `sudo tailscale serve --bg --https=18801 http://127.0.0.1:<apollo-port>`
+   (serve fetches and renews the same Let's Encrypt cert automatically).
+3. Always connect by the `https://<machine>.<tailnet>.ts.net` name, never a bare
+   `100.x.y.z` address (the cert is issued for the name).
+
+If the cert is missing or untrusted, calls fail closed: Apollo features fall
+back to cached/public data, ratings stay queued on-device and retry later, and
+logcat shows `TLS rejected ... server needs a trusted cert`. Nothing crashes.
+
+For a server that cannot get a public cert, pin it instead of trusting
+everything: add a `<domain-config>` with a `<pin-set>` (SHA-256 of the server's
+public key) to `res/xml/network_security_config.xml`. Never reintroduce a custom
+`X509TrustManager`; `NoTrustAllTlsTest` fails the build if one appears.
+
 ## Build
 
 ```bash

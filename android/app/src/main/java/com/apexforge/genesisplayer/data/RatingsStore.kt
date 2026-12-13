@@ -7,12 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
+import javax.net.ssl.SSLException
 
 private const val TAG = "GenesisPlayer"
 
@@ -25,7 +20,7 @@ private const val TAG = "GenesisPlayer"
  *     unsynced rating events bound for Apollo's taste receiver.
  *
  * The taste receiver lives on the tailnet only (never public):
- *   http://100.73.49.83:18801/rate   (zane-box)
+ *   https://zane-box-1.tail63e556.ts.net:18801/rate   (zane-box)
  * Sync is fire-and-forget on a daemon thread — playback NEVER waits on it.
  */
 object RatingsStore {
@@ -35,9 +30,9 @@ object RatingsStore {
 
     /** Tailnet-only Apollo taste receiver (tailscale serve, TLS by tailscaled).
      *  Reachable ONLY from enrolled tailnet devices — never public, by design.
-     *  The serve cert comes from the tailnet's internal CA, which Android does
-     *  not trust by default; TasteSync uses a trust manager scoped to this one
-     *  hardcoded host (the WireGuard tailnet itself is the auth boundary). */
+     *  TLS uses the platform default trust store: the server must present a
+     *  publicly trusted cert for its *.ts.net name (`tailscale cert`, Let's
+     *  Encrypt). An untrusted cert fails closed and ratings stay queued. */
     const val TASTE_URL = "https://zane-box-1.tail63e556.ts.net:18801/rate"
 
     private fun prefs(context: Context) =
@@ -183,23 +178,6 @@ object RatingsStore {
 
 /** Fire-and-forget sender: pushes unsynced ratings to the tailnet taste receiver. */
 object TasteSync {
-    /**
-     * Trust manager scoped to the single hardcoded tailnet serve host.
-     * The tailnet's internal CA is not in Android's trust store; the
-     * WireGuard tailnet (authenticated peers, encrypted transport) is the
-     * auth boundary, and this manager is never used for any other host.
-     */
-    private fun tailnetSsl(): SSLContext {
-        val permissive = object : X509TrustManager {
-            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-        }
-        return SSLContext.getInstance("TLS").apply {
-            init(null, arrayOf<TrustManager>(permissive), SecureRandom())
-        }
-    }
-
     fun syncNow(context: Context) {
         val app = context.applicationContext
         // Synchronous attempt line: emitted on the CALLER thread at rating
@@ -215,12 +193,11 @@ object TasteSync {
                     Log.i(TAG, "TasteSync: nothing pending, skipping network attempt")
                     return@Thread
                 }
-                val ssl = tailnetSsl()
                 val sent = mutableListOf<JSONObject>()
                 for (e in events) {
                     try {
-                        val c = (URL(RatingsStore.TASTE_URL).openConnection() as HttpsURLConnection).apply {
-                            sslSocketFactory = ssl.socketFactory
+                        val c = (URL(RatingsStore.TASTE_URL).openConnection() as HttpURLConnection).apply {
+                            // Platform-default TLS: system trust + hostname verification.
                             connectTimeout = 8000
                             readTimeout = 8000
                             requestMethod = "POST"
@@ -232,6 +209,9 @@ object TasteSync {
                         c.disconnect()
                         if (code == 200) sent.add(e)
                         else Log.i(TAG, "TasteSync: receiver HTTP $code, will retry later")
+                    } catch (ex: SSLException) {
+                        Log.w(TAG, "TasteSync: TLS rejected (${ex.message}) — server needs a trusted cert (tailscale cert); ratings stay queued")
+                        break // keep everything queued, retry next time
                     } catch (ex: Exception) {
                         Log.i(TAG, "TasteSync: unreachable (${ex.message}), will retry later")
                         break // network down — keep the rest queued, retry next time
